@@ -1,0 +1,212 @@
+---
+title: "What Drives Ground-Level Ozone in New York? An R Analysis of Air Quality"
+author: "Krishna Singh"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+```
+
+# 1. Problem Statement
+
+Ground-level ozone is a harmful air pollutant that causes breathing problems and is linked to hot, sunny, still weather. **Which weather factors best explain ozone levels, and can we predict high-ozone days?**
+
+**Objectives**
+
+1. Clean and explore the air quality data.
+2. Test whether ozone differs across months and between hot and cooler days.
+3. Build a regression model to quantify the effect of temperature, wind and solar radiation.
+4. Group days into weather types using K-Means clustering.
+
+# 2. Dataset
+
+R's built-in `airquality` dataset: daily readings in New York, May to September 1973 (153 rows).
+
+| Variable | Meaning |
+|---|---|
+| Ozone | Mean ozone (parts per billion), 1pm to 3pm |
+| Solar.R | Solar radiation (langleys), 8am to 12pm |
+| Wind | Average wind speed (mph) |
+| Temp | Maximum daily temperature (°F) |
+| Month, Day | Date |
+
+```{r load}
+data("airquality")
+df <- airquality
+str(df)
+head(df)
+```
+
+# 3. Data Cleaning
+
+```{r missing}
+colSums(is.na(df))
+round(colMeans(is.na(df)) * 100, 1)
+```
+
+Ozone and Solar.R contain missing values. Because ozone is the target variable, rows with missing ozone are dropped for modelling. Missing solar radiation is imputed with the median, which is robust to skew.
+
+```{r clean}
+df <- df %>%
+  mutate(
+    Date      = as.Date(paste(1973, Month, Day, sep = "-")),
+    MonthName = factor(month.name[Month], levels = month.name[5:9]),
+    Solar.R   = ifelse(is.na(Solar.R), median(Solar.R, na.rm = TRUE), Solar.R),
+    Temp_C    = round((Temp - 32) * 5 / 9, 1)
+  )
+
+clean <- df %>% filter(!is.na(Ozone))
+cat("Rows before:", nrow(df), "| after removing missing ozone:", nrow(clean), "\n")
+summary(clean)
+```
+
+# 4. Exploratory Data Analysis
+
+## 4.1 Distribution of ozone
+
+```{r hist}
+ggplot(clean, aes(Ozone)) +
+  geom_histogram(bins = 25, fill = "steelblue", colour = "white") +
+  labs(title = "Distribution of Daily Ozone", x = "Ozone (ppb)", y = "Days")
+```
+
+Ozone is strongly right-skewed: most days are low, with a few very high days. This suggests a log transformation for modelling.
+
+## 4.2 Ozone by month
+
+```{r box}
+ggplot(clean, aes(MonthName, Ozone, fill = MonthName)) +
+  geom_boxplot(show.legend = FALSE) +
+  labs(title = "Ozone by Month", x = NULL, y = "Ozone (ppb)")
+```
+
+## 4.3 Relationships with weather
+
+```{r scatter}
+clean %>%
+  pivot_longer(c(Temp, Wind, Solar.R), names_to = "Factor", values_to = "Value") %>%
+  ggplot(aes(Value, Ozone)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = TRUE, colour = "red") +
+  facet_wrap(~Factor, scales = "free_x") +
+  labs(title = "Ozone vs Weather Factors")
+```
+
+## 4.4 Correlation
+
+```{r cor}
+cor_mat <- round(cor(clean[, c("Ozone", "Solar.R", "Wind", "Temp")]), 2)
+cor_mat
+```
+
+# 5. Statistical Analysis
+
+## 5.1 Does ozone differ across months? (Kruskal-Wallis)
+
+Ozone is skewed, so a non-parametric test is used instead of ANOVA.
+
+```{r kruskal}
+kruskal.test(Ozone ~ MonthName, data = clean)
+```
+
+H0: ozone distribution is the same in all months. A p-value below 0.05 means we reject H0.
+
+## 5.2 Are hot days more polluted? (Wilcoxon test)
+
+```{r wilcox}
+clean <- clean %>% mutate(DayType = ifelse(Temp >= median(Temp), "Hot", "Cool"))
+wilcox.test(Ozone ~ DayType, data = clean)
+clean %>% group_by(DayType) %>% summarise(n = n(), mean_ozone = mean(Ozone), median_ozone = median(Ozone))
+```
+
+## 5.3 Multiple linear regression
+
+Log of ozone is modelled to reduce skew.
+
+```{r lm}
+model <- lm(log(Ozone) ~ Temp + Wind + Solar.R, data = clean)
+summary(model)
+```
+
+**Interpretation guide:** a positive Temp coefficient means hotter days have higher ozone; a negative Wind coefficient means windier days disperse ozone. Check R-squared for how much variation the model explains, and the p-values for which predictors are significant.
+
+### Model diagnostics
+
+```{r diag, fig.height=6}
+par(mfrow = c(2, 2))
+plot(model)
+par(mfrow = c(1, 1))
+```
+
+### Actual vs predicted
+
+```{r pred}
+clean$Predicted <- exp(predict(model))
+ggplot(clean, aes(Predicted, Ozone)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, colour = "red", linetype = "dashed") +
+  labs(title = "Actual vs Predicted Ozone", x = "Predicted (ppb)", y = "Actual (ppb)")
+
+cat("RMSE (ppb):", round(sqrt(mean((clean$Ozone - clean$Predicted)^2)), 2), "\n")
+```
+
+# 6. K-Means Clustering of Weather Days
+
+```{r kmeans-k}
+vars   <- clean[, c("Temp", "Wind", "Solar.R")]
+scaled <- scale(vars)
+
+set.seed(123)
+wss <- sapply(1:8, function(k) kmeans(scaled, centers = k, nstart = 25)$tot.withinss)
+plot(1:8, wss, type = "b", pch = 19, xlab = "Number of clusters (k)",
+     ylab = "Total within-cluster SS", main = "Elbow Method")
+```
+
+```{r kmeans-fit}
+set.seed(123)
+km <- kmeans(scaled, centers = 3, nstart = 25)
+clean$Cluster <- factor(km$cluster)
+
+clean %>%
+  group_by(Cluster) %>%
+  summarise(days = n(), Temp = mean(Temp), Wind = mean(Wind),
+            Solar = mean(Solar.R), Ozone = mean(Ozone))
+
+plot(clean$Temp, clean$Wind, col = clean$Cluster, pch = 19,
+     xlab = "Temp", ylab = "Wind", main = "Weather Clusters")
+legend("topright", legend = levels(clean$Cluster), col = 1:3, pch = 19,
+       title = "Cluster")
+```
+
+Describe each cluster in words, for example "hot, calm, sunny days with the highest ozone" versus "cool, windy days with the lowest ozone". Base your labels on the table above.
+
+# 7. Key Findings
+
+Fill these in from your own output after knitting:
+
+1. Ozone is right-skewed and highest in (month) and (month).
+2. Temperature has the strongest positive correlation with ozone (r = ...); wind has a negative one (r = ...).
+3. The Kruskal-Wallis and Wilcoxon tests were (significant / not significant), so ...
+4. The regression explains about (R-squared) of the variation in log ozone.
+5. K-Means found three weather types; the one with the highest ozone is ...
+
+# 8. Limitations and Conclusion
+
+- Data covers only five months of a single year (1973) at one location.
+- Median imputation of solar radiation slightly reduces variance.
+- Linear models miss non-linear effects (the scatterplots show curvature in Temp and Wind).
+- Correlation does not prove causation.
+
+**Conclusion:** Hot, sunny, low-wind days produce the highest ozone. Weather alone gives a useful early-warning signal for pollution alerts.
+
+**Future work:** add traffic and emissions data, try random forests or GAMs, and use multi-year data.
